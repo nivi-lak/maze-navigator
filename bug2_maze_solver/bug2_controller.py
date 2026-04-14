@@ -15,6 +15,7 @@ Publications  : /cmd_vel (geometry_msgs/Twist)
 """
 
 import math
+import time
 
 import rclpy
 from rclpy.node import Node
@@ -30,10 +31,10 @@ from tf_transformations import euler_from_quaternion
 GOAL_X = 5.0          # [m]  target x-coordinate
 GOAL_Y = 0.0          # [m]  target y-coordinate
 
-OBSTACLE_DIST   = 0.55  # [m]  front-clear threshold → trigger wall follow
+OBSTACLE_DIST   = 0.50  # [m]  front-clear threshold → trigger wall follow
 WALL_DIST       = 0.40  # [m]  desired wall-following distance (left side)
 GOAL_TOLERANCE  = 0.25  # [m]  distance to goal at which we stop
-LINE_TOLERANCE  = 0.15  # [m]  how close to start-goal line triggers GTG switch
+LINE_TOLERANCE  = 0.30  # [m]  how close to start-goal line triggers GTG switch
 STUCK_TIMEOUT   = 6.0   # [s]  no progress within this window → RECOVERY
 STUCK_MIN_DIST  = 0.05  # [m]  minimum travel to NOT be considered stuck
 
@@ -95,6 +96,8 @@ class Bug2Controller(Node):
 
         # Flag: only switch GTG→WF once per obstacle encounter
         self._wall_follow_entry_pos = None
+        self._left_m_line = False
+        self.hit_point_distance = float('inf')
 
         # ── Main control timer ───────────────────────────────────────────
         self.create_timer(1.0 / CONTROL_HZ, self._control_loop)
@@ -185,14 +188,14 @@ class Bug2Controller(Node):
         Align heading toward goal, then drive forward.
         If obstacle detected in front → switch to WALL_FOLLOW.
         """
-        if self.regions["front"] < OBSTACLE_DIST:
+        angle_to_goal = self._angle_to_goal()
+        angle_err     = self._normalize_angle(angle_to_goal - self.yaw)
+
+        if self.regions["front"] < OBSTACLE_DIST and abs(angle_err) < 0.3:
             self.obstacle_encounters += 1
             self._wall_follow_entry_pos = (self.x, self.y)
             self._transition(State.WALL_FOLLOW)
             return
-
-        angle_to_goal = self._angle_to_goal()
-        angle_err     = self._normalize_angle(angle_to_goal - self.yaw)
 
         if abs(angle_err) > ANGLE_TOL:
             # Rotate in place toward goal
@@ -208,41 +211,47 @@ class Bug2Controller(Node):
 
     def _wall_follow(self):
         """
-        Keep a wall on the left side.
+        Keep a wall on the left side (P-controller).
         Switch back to GO_TO_GOAL when the robot crosses the M-line
         at a point closer to the goal than the wall-hit point.
         """
+        dist_to_m_line = self._distance_to_m_line()
+        dist_to_goal   = math.hypot(self.goal_x - self.x, self.goal_y - self.y)
+
         # ── Bug2 leave condition ─────────────────────────────────────────
-        on_line   = self._distance_to_m_line() < LINE_TOLERANCE
-        entry_pos = self._wall_follow_entry_pos or (self.start_x, self.start_y)
-        closer    = (math.hypot(self.goal_x - self.x, self.goal_y - self.y) <
-                     math.hypot(self.goal_x - entry_pos[0],
-                                self.goal_y - entry_pos[1]) - 0.05)
-
+        on_m_line = dist_to_m_line < 0.05
+        closer    = dist_to_goal < self.hit_point_distance
+        
         # Don't switch immediately on entry (add a short travel guard)
+        entry_pos = self._wall_follow_entry_pos or (self.start_x, self.start_y)
         traveled_enough = math.hypot(self.x - entry_pos[0],
-                                      self.y - entry_pos[1]) > 0.20
+                                     self.y - entry_pos[1]) > 0.10
 
-        if on_line and closer and traveled_enough:
-            self._transition(State.GO_TO_GOAL)
-            return
-
-        # ── Left-hand wall following logic ──────────────────────────────
+        # ── Left-hand wall following logic (Proportional Control) ───────
         front = self.regions["front"]
         left  = self.regions["left"]
 
+        # Hysteresis: only leave wall if front is clear (>0.7)
+        if on_m_line and closer and traveled_enough and front > 0.7:
+            self._publish_vel(0.0, 0.0)
+            time.sleep(0.2)
+            self._transition(State.GO_TO_GOAL)
+            return
+
         if front < OBSTACLE_DIST:
-            # Wall blocking front → turn right
-            self._publish_vel(0.0, -ROTATE_SPEED)
-        elif left < WALL_DIST * 0.7:
-            # Too close to left wall → veer right slightly
-            self._publish_vel(WALL_FWD_SPEED, -ROTATE_SPEED * 0.5)
-        elif left > WALL_DIST * 1.4:
-            # Too far from left wall → veer left to re-acquire wall
-            self._publish_vel(WALL_FWD_SPEED,  ROTATE_SPEED * 0.5)
+            # turn right to keep wall on left, never go to zero linear
+            self._publish_vel(0.12, -ROTATE_SPEED)
         else:
-            # Good wall distance → drive forward
-            self._publish_vel(WALL_FWD_SPEED, 0.0)
+            # P-controller for smoother logic
+            error = left - WALL_DIST  # Positive = too far, Negative = too close
+            
+            # If too far (error > 0), turn left (positive angular velocity)
+            angular = 0.8 * error
+            
+            # Clamp angular velocity to prevent wobble
+            angular = max(min(angular, 0.5), -0.5)
+            
+            self._publish_vel(WALL_FWD_SPEED, angular)
 
     # ====================================================================
     # State: RECOVERY
@@ -277,6 +286,9 @@ class Bug2Controller(Node):
                 f"| pos=({self.x:.2f},{self.y:.2f})"
             )
             self.state = new_state
+            if new_state == State.WALL_FOLLOW:
+                self._left_m_line = False
+                self.hit_point_distance = math.hypot(self.goal_x - self.x, self.goal_y - self.y)
 
     def _publish_vel(self, linear: float, angular: float):
         msg = TwistStamped()
@@ -341,9 +353,13 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
-        node._publish_vel(0.0, 0.0)   # stop robot on exit
+        try:
+            node._publish_vel(0.0, 0.0)   # stop robot on exit
+        except Exception:
+            pass
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":
